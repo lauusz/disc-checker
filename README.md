@@ -1,142 +1,143 @@
 # DISC Checker
 
-DISC Checker adalah aplikasi desktop sederhana untuk membaca foto lembar jawaban DISC, membantu review jawaban hasil scan, lalu mengekspor hasilnya ke file Excel berdasarkan template `DISC.xlsx`.
+DISC Checker is a small Windows desktop application for scanning DISC answer sheet photos, reviewing the detected answers, and exporting the result into an Excel file based on the `DISC.xlsx` template.
 
-Aplikasi ini berjalan lokal di Windows dan tidak memakai API AI. Proses scan menggunakan OpenCV, sedangkan hasil akhir ditulis ke workbook Excel dengan `openpyxl`.
+The app runs locally and does not use any AI API. Image scanning is handled with OpenCV, and Excel output is generated with `openpyxl`.
 
-## Fitur
+## Features
 
-- Scan foto lembar jawaban DISC dari file gambar.
-- Mendukung format `JPG`, `JPEG`, `PNG`, dan `HEIC`.
-- Preview hasil scan dengan kontrol zoom.
-- Review dan koreksi jawaban manual sebelum export.
-- Export hasil ke file Excel dengan format `NAMA_DISC.xlsx`.
-- Bisa dijalankan dari source atau dibuild menjadi file `.exe`.
+- Scan DISC answer sheet photos from image files.
+- Supports `JPG`, `JPEG`, `PNG`, and `HEIC` images.
+- Shows a scan preview with zoom controls.
+- Allows manual review and correction before export.
+- Exports results to Excel using the `NAMA_DISC.xlsx` filename format.
+- Can be run from source or built into a Windows `.exe`.
 
-## Struktur Penting
+## Project Structure
 
 ```text
 app/
-  desktop.py                 Aplikasi desktop Tkinter
-  requirements.txt           Dependency Python
-  scanner/                   Core scanner dan export Excel
-  config/answer_boxes.json   Koordinat kotak jawaban
+  desktop.py                 Tkinter desktop app
+  requirements.txt           Python dependencies
+  scanner/                   Scanner and Excel export core
+  config/answer_boxes.json   Answer box coordinates
 
-DISC.xlsx                    Template output Excel
-template.JPEG                Template referensi scan
-run.bat                      Shortcut menjalankan aplikasi
-build_exe.bat                Script build aplikasi menjadi EXE
-example/                     Contoh foto untuk testing
+DISC.xlsx                    Excel output template
+template.JPEG                Scan reference template
+run.bat                      App launcher
+build_exe.bat                EXE build script
+example/                     Optional local test images, ignored by git
 ```
 
-## Kebutuhan
+## Requirements
 
 - Windows
-- Python 3.12 atau versi Python 3 yang kompatibel
-- File `DISC.xlsx` dan `template.JPEG` harus berada di root project
+- Python 3.12 or another compatible Python 3 version
+- `DISC.xlsx` and `template.JPEG` must be placed in the project root
 
 ## Setup
 
-Jalankan dari root project:
+Run these commands from the project root:
 
 ```powershell
 python -m venv app/.venv
 app\.venv\Scripts\python.exe -m pip install -r app/requirements.txt
 ```
 
-## Menjalankan Aplikasi
+## Run the App
 
-Cara cepat:
+Fastest option:
 
 ```text
 Double-click run.bat
 ```
 
-Atau jalankan lewat terminal:
+Or run it from the terminal:
 
 ```powershell
 app\.venv\Scripts\python.exe app/desktop.py
 ```
 
-## Cara Pemakaian
+## How to Use
 
-1. Isi data peserta: nama, usia, jenis kelamin, dan tanggal tes.
-2. Klik `Pilih Foto`, lalu pilih foto lembar jawaban DISC.
-3. Klik `Scan Foto`.
-4. Cek preview hasil scan dan panel review jawaban.
-5. Koreksi jawaban yang masih salah atau perlu dicek manual.
-6. Klik `Export Excel`.
-7. Pilih folder output.
-8. File Excel hasil export akan tersimpan dengan format `NAMA_DISC.xlsx`.
+1. Fill in participant data: name, age, gender, and test date.
+2. Click `Pilih Foto` and select a DISC answer sheet photo.
+3. Click `Scan Foto`.
+4. Review the scan preview and detected answers.
+5. Correct any wrong or uncertain answers manually.
+6. Click `Export Excel`.
+7. Select the output folder.
+8. The exported Excel file will be saved using the `NAMA_DISC.xlsx` format.
 
-## Build Menjadi EXE
+## Build an EXE
 
-Install PyInstaller di virtual environment:
+Install PyInstaller inside the virtual environment:
 
 ```powershell
 app\.venv\Scripts\python.exe -m pip install pyinstaller
 ```
 
-Lalu jalankan:
+Then run:
 
 ```text
 Double-click build_exe.bat
 ```
 
-Hasil build akan berada di:
+The build output will be created at:
 
 ```text
 dist\DISC Checker\DISC Checker.exe
 ```
 
-## Testing Scanner
+## Test the Scanner
 
-Semua gambar di folder `example` bisa dites otomatis:
+All images inside the `example` folder can be tested automatically:
 
 ```powershell
 app\.venv\Scripts\python.exe app/test_scanner.py example
 ```
 
-Output debug dan ringkasan scan tersimpan di:
+Debug output and scan summaries are saved to:
 
 ```text
 app/outputs/testing
 ```
 
-## Kalibrasi Kotak Jawaban
+## Calibrate Answer Boxes
 
-Koordinat kotak jawaban berada di:
+Answer box coordinates are stored in:
 
 ```text
 app/config/answer_boxes.json
 ```
 
-Render overlay semua kotak:
+Render all boxes as an overlay:
 
 ```powershell
 app\.venv\Scripts\python.exe app/calibrate_boxes.py render
 ```
 
-Render crop satu nomor:
+Render a crop for one question:
 
 ```powershell
 app\.venv\Scripts\python.exe app/calibrate_boxes.py crop 9
 ```
 
-Geser satu kotak:
+Move one answer box:
 
 ```powershell
 app\.venv\Scripts\python.exe app/calibrate_boxes.py nudge 9 P 2 --dx 4 --dy -2
 ```
 
-Jika layout kertas berubah, perbarui `template.JPEG`, lalu cek ulang koordinat di `answer_boxes.json`.
+If the answer sheet layout changes, update `template.JPEG`, then recheck the coordinates in `answer_boxes.json`.
 
-## Catatan Upload ke GitHub
+## GitHub Upload Notes
 
-File source yang penting untuk di-push:
+Important source files to push:
 
 ```text
 app/
+.gitignore
 DISC.xlsx
 template.JPEG
 run.bat
@@ -144,4 +145,4 @@ build_exe.bat
 README.md
 ```
 
-Folder hasil generate seperti `app/.venv`, `build`, `dist`, dan `outputs` biasanya tidak perlu ikut di-push kecuali memang ingin membagikan hasil build EXE.
+Generated folders such as `app/.venv`, `build`, `dist`, and `outputs` usually do not need to be pushed unless you intentionally want to share the built EXE.

@@ -1,0 +1,15 @@
+# Local environment
+app/.venv/
+__pycache__/
+*.pyc
+
+# Private input and generated outputs
+photos/
+example/
+output/
+outputs/
+app/outputs/
+
+# Build artifacts
+build/
+dist/
