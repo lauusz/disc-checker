@@ -12,6 +12,11 @@ app\.venv\Scripts\python.exe -m PyInstaller ^
     --noconfirm ^
     --clean ^
     --windowed ^
+    --hidden-import win32com.client ^
+    --hidden-import pythoncom ^
+    --hidden-import PySide6.QtPdf ^
+    --hidden-import PySide6.QtPdfWidgets ^
+    --hidden-import PySide6.QtPrintSupport ^
     --name "DISC Checker" ^
     --add-data "DISC.xlsx;." ^
     --add-data "template.JPEG;." ^

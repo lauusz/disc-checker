@@ -1,16 +1,36 @@
 from __future__ import annotations
 
 import datetime as dt
+import os
+import shutil
 import sys
-import threading
-import tkinter as tk
+import tempfile
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
-from typing import Any
+from typing import Any, Callable
 
-from PIL import Image, ImageOps, ImageTk
+from PIL import Image, ImageOps
+from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QImage, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFileDialog,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
 
-from scanner.excel_writer import export_disc_workbook
+from print_dialog import PrintPreviewDialog
+from scanner.excel_report import ReportBuild, build_report
+from scanner.excel_writer import export_disc_workbook, safe_filename_name
 from scanner.image_scanner import QuestionScan, ScanResult, scan_disc_image
 from scanner.mapping import blank_answer_payload
 
@@ -33,6 +53,7 @@ def output_root() -> Path:
 PROJECT_ROOT = output_root()
 TEMPLATE_PATH = resource_root() / "DISC.xlsx"
 OUTPUT_DIR = PROJECT_ROOT / "outputs" / "desktop"
+RESULTS_DIR = PROJECT_ROOT / "results"
 SUPPORTED_IMAGES = (".jpg", ".jpeg", ".png", ".heic")
 MIN_ZOOM = 25
 MAX_ZOOM = 300
@@ -122,8 +143,6 @@ def default_test_date() -> str:
 
 
 def _option_value(value: Any) -> int | None:
-    if hasattr(value, "get"):
-        value = value.get()
     try:
         option = int(value)
     except (TypeError, ValueError):
@@ -131,341 +150,444 @@ def _option_value(value: Any) -> int | None:
     return option if 1 <= option <= 4 else None
 
 
-class DiscCheckerApp:
-    def __init__(self, root: tk.Tk) -> None:
-        self.root = root
-        self.root.title("DISC Checker")
-        self.root.geometry("1360x780")
-        self.root.minsize(1180, 650)
+def pil_to_pixmap(image: Image.Image) -> QPixmap:
+    image = image.convert("RGB")
+    qimage = QImage(image.tobytes(), image.width, image.height, image.width * 3, QImage.Format.Format_RGB888)
+    return QPixmap.fromImage(qimage.copy())  # copy: QImage only borrows the bytes
+
+
+def load_photo(path: Path) -> Image.Image:
+    return ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+
+
+class _Signals(QObject):
+    done = Signal(int, object)
+    failed = Signal(int, str)
+
+
+class _Job(QRunnable):
+    """Run fn on the pool; the token lets the window drop results it no longer wants."""
+
+    def __init__(self, token: int, fn: Callable[[], Any]) -> None:
+        super().__init__()
+        self.token, self.fn, self.signals = token, fn, _Signals()
+
+    def run(self) -> None:
+        try:
+            result = self.fn()
+        except Exception as exc:  # always reported to the operator
+            self.signals.failed.emit(self.token, str(exc))
+            return
+        self.signals.done.emit(self.token, result)
+
+
+class DiscCheckerWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("DISC Checker")
+        self.resize(1360, 780)
 
         self.photo_path: Path | None = None
         self.scan_result: ScanResult | None = None
-        self.input_preview: ImageTk.PhotoImage | None = None
-        self.result_preview: ImageTk.PhotoImage | None = None
-        self.result_image_base: Image.Image | None = None
-        self.result_canvas_image: int | None = None
-        self.answer_vars: dict[int, dict[str, tk.StringVar]] = {}
-
-        self.name_var = tk.StringVar()
-        self.age_var = tk.StringVar()
-        self.gender_var = tk.StringVar()
-        self.date_var = tk.StringVar(value=default_test_date())
-        self.status_var = tk.StringVar(value="Pilih foto lembar DISC untuk mulai.")
-        self.zoom_var = tk.IntVar(value=100)
+        self.result_image: Image.Image | None = None
+        self.zoom = 100
+        self.answer_boxes: dict[int, dict[str, QComboBox]] = {}
+        self.pool = QThreadPool.globalInstance()
+        self._jobs: list[_Job] = []  # keep Python refs until the job reports back
+        self.scan_token = 0
+        self.build_token = 0
+        self.build: ReportBuild | None = None
+        self.build_key: tuple | None = None
+        self.session_dir: Path | None = None
+        self.scanning = False
+        self.building = False
 
         self._build_ui()
 
+    # ---- UI construction ---------------------------------------------------
     def _build_ui(self) -> None:
-        self.root.columnconfigure(0, weight=0)
-        self.root.columnconfigure(1, weight=1)
-        self.root.rowconfigure(0, weight=1)
+        root = QWidget()
+        self.setCentralWidget(root)
+        grid = QGridLayout(root)
 
-        left = ttk.Frame(self.root, padding=14)
-        left.grid(row=0, column=0, sticky="nsew")
-        left.columnconfigure(0, weight=1)
+        left = QVBoxLayout()
+        left.addWidget(self._participant_box())
+        left.addWidget(self._photo_box(), 1)
+        grid.addLayout(left, 0, 0)
 
-        right = ttk.Frame(self.root, padding=(0, 14, 14, 14))
-        right.grid(row=0, column=1, sticky="nsew")
-        right.columnconfigure(0, weight=1)
-        right.columnconfigure(1, weight=0, minsize=520)
-        right.rowconfigure(0, weight=1)
+        right = QHBoxLayout()
+        right.addWidget(self._result_box(), 1)
+        right.addWidget(self._answer_box())
+        grid.addLayout(right, 0, 1)
+        grid.setColumnStretch(1, 1)
 
-        self._build_participant_panel(left)
-        self._build_input_panel(left)
-        self._build_result_panel(right)
-        self._build_answer_panel(right)
-        self._build_footer(right)
+        footer = QHBoxLayout()
+        self.status = QLabel("Pilih foto lembar DISC untuk mulai.")
+        self.export_button = QPushButton("Export Excel")
+        self.print_button = QPushButton("Cetak Hasil")
+        self.export_button.clicked.connect(self.export_excel)
+        self.print_button.clicked.connect(self.print_result)
+        footer.addWidget(self.status, 1)
+        footer.addWidget(self.export_button)
+        footer.addWidget(self.print_button)
+        grid.addLayout(footer, 1, 0, 1, 2)
+        self._sync_buttons()
 
-    def _build_participant_panel(self, parent: ttk.Frame) -> None:
-        frame = ttk.LabelFrame(parent, text="Data peserta", padding=12)
-        frame.grid(row=0, column=0, sticky="ew")
-        frame.columnconfigure(1, weight=1)
-
+    def _participant_box(self) -> QGroupBox:
+        box = QGroupBox("Data peserta")
+        box.setFixedWidth(300)
+        form = QGridLayout(box)
+        self.name_edit, self.age_edit = QLineEdit(), QLineEdit()
+        self.gender_box = QComboBox()
+        self.gender_box.addItems(["", "Perempuan", "Laki-laki"])
+        self.date_edit = QLineEdit(default_test_date())
         fields = (
-            ("Nama", self.name_var, None),
-            ("Usia", self.age_var, None),
-            ("Jenis kelamin", self.gender_var, ("", "Perempuan", "Laki-laki")),
-            ("Tanggal tes", self.date_var, None),
+            ("Nama", self.name_edit),
+            ("Usia", self.age_edit),
+            ("Jenis kelamin", self.gender_box),
+            ("Tanggal tes", self.date_edit),
         )
-        for row, (label, variable, values) in enumerate(fields):
-            ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", pady=4)
-            if values is None:
-                widget = ttk.Entry(frame, textvariable=variable)
-            else:
-                widget = ttk.Combobox(frame, textvariable=variable, values=values, state="readonly")
-            widget.grid(row=row, column=1, sticky="ew", padx=(10, 0), pady=4)
+        for row, (label, widget) in enumerate(fields):
+            form.addWidget(QLabel(label), row, 0)
+            form.addWidget(widget, row, 1)
+        form.setColumnStretch(1, 1)
+        return box
 
-    def _build_input_panel(self, parent: ttk.Frame) -> None:
-        frame = ttk.LabelFrame(parent, text="Foto", padding=12)
-        frame.grid(row=1, column=0, sticky="nsew", pady=(12, 0))
-        parent.rowconfigure(1, weight=1)
-        frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(2, weight=1)
+    def _photo_box(self) -> QGroupBox:
+        box = QGroupBox("Foto")
+        box.setFixedWidth(300)
+        layout = QVBoxLayout(box)
+        self.choose_button = QPushButton("Pilih Foto")
+        self.choose_button.clicked.connect(self.choose_photo)
+        self.photo_label = QLabel("Belum ada foto")
+        self.input_preview = QLabel("Preview foto")
+        self.input_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.input_preview.setFrameShape(QLabel.Shape.Box)
+        self.scan_button = QPushButton("Scan Foto")
+        self.scan_button.clicked.connect(self.scan_photo)
+        layout.addWidget(self.choose_button)
+        layout.addWidget(self.photo_label)
+        layout.addWidget(self.input_preview, 1)
+        layout.addWidget(self.scan_button)
+        return box
 
-        ttk.Button(frame, text="Pilih Foto", command=self.choose_photo).grid(row=0, column=0, sticky="ew")
-        self.photo_label = ttk.Label(frame, text="Belum ada foto", foreground="#65717f")
-        self.photo_label.grid(row=1, column=0, sticky="ew", pady=(8, 8))
-        self.input_image_label = ttk.Label(frame, text="Preview foto", anchor="center", relief="solid")
-        self.input_image_label.grid(row=2, column=0, sticky="nsew")
+    def _result_box(self) -> QGroupBox:
+        box = QGroupBox("Preview hasil scan")
+        layout = QVBoxLayout(box)
+        bar = QHBoxLayout()
+        buttons = (("Fit", self.fit_result_image), ("-", lambda: self.zoom_result(-25)), ("+", lambda: self.zoom_result(25)))
+        for text, handler in buttons:
+            button = QPushButton(text)
+            button.setFixedWidth(48)
+            button.clicked.connect(handler)
+            bar.addWidget(button)
+        self.zoom_label = QLabel("100%")
+        self.warning_label = QLabel("")
+        self.warning_label.setStyleSheet("color:#8a5a00;")
+        bar.addWidget(self.zoom_label)
+        bar.addWidget(self.warning_label, 1)
+        self.result_label = QLabel(EMPTY_RESULT_TEXT)
+        self.result_label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self.result_scroll = QScrollArea()
+        self.result_scroll.setWidget(self.result_label)
+        layout.addLayout(bar)
+        layout.addWidget(self.result_scroll, 1)
+        return box
 
-        self.scan_button = ttk.Button(frame, text="Scan Foto", command=self.scan_photo, state="disabled")
-        self.scan_button.grid(row=3, column=0, sticky="ew", pady=(10, 0))
+    def _answer_box(self) -> QGroupBox:
+        box = QGroupBox("Review jawaban")
+        box.setFixedWidth(540)
+        layout = QVBoxLayout(box)
+        self.review_hint = QLabel("Belum ada hasil scan.")
+        self.review_hint.setWordWrap(True)
+        self.answer_grid = QGridLayout()
+        layout.addWidget(self.review_hint)
+        layout.addLayout(self.answer_grid)
+        layout.addStretch(1)
+        return box
 
-    def _build_result_panel(self, parent: ttk.Frame) -> None:
-        frame = ttk.LabelFrame(parent, text="Preview hasil scan", padding=12)
-        frame.grid(row=0, column=0, sticky="nsew")
-        frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(1, weight=1)
+    # ---- state helpers -------------------------------------------------------
+    def participant(self) -> dict[str, str]:
+        return participant_payload(
+            self.name_edit.text(), self.age_edit.text(), self.gender_box.currentText(), self.date_edit.text()
+        )
 
-        toolbar = ttk.Frame(frame)
-        toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        toolbar.columnconfigure(5, weight=1)
-        ttk.Button(toolbar, text="Fit", command=self.fit_result_image).grid(row=0, column=0, padx=(0, 6))
-        ttk.Button(toolbar, text="-", width=3, command=lambda: self.zoom_result(-25)).grid(row=0, column=1, padx=(0, 4))
-        ttk.Button(toolbar, text="+", width=3, command=lambda: self.zoom_result(25)).grid(row=0, column=2, padx=(0, 8))
-        ttk.Label(toolbar, textvariable=self.zoom_var, width=4, anchor="e").grid(row=0, column=3)
-        ttk.Label(toolbar, text="%").grid(row=0, column=4, padx=(2, 12))
-        self.warning_label = ttk.Label(toolbar, text="", foreground="#8a5a00")
-        self.warning_label.grid(row=0, column=5, sticky="w")
+    def answers(self) -> dict[int, dict[str, int | None]]:
+        """Final answers = whatever the review form shows now, operator corrections included."""
+        return answer_payload_from_values(
+            {q: {k: box.currentText() for k, box in kinds.items()} for q, kinds in self.answer_boxes.items()}
+        )
 
-        viewer = ttk.Frame(frame)
-        viewer.grid(row=1, column=0, sticky="nsew")
-        viewer.columnconfigure(0, weight=1)
-        viewer.rowconfigure(0, weight=1)
-        self.result_canvas = tk.Canvas(viewer, background="#f4f4f4", highlightthickness=1, highlightbackground="#a8a8a8")
-        y_scroll = ttk.Scrollbar(viewer, orient="vertical", command=self.result_canvas.yview)
-        x_scroll = ttk.Scrollbar(viewer, orient="horizontal", command=self.result_canvas.xview)
-        self.result_canvas.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
-        self.result_canvas.grid(row=0, column=0, sticky="nsew")
-        y_scroll.grid(row=0, column=1, sticky="ns")
-        x_scroll.grid(row=1, column=0, sticky="ew")
-        self._clear_result_preview()
+    def _key(self) -> tuple:
+        """Identity of everything a report depends on; a different key means the preview is stale."""
+        answers = self.answers()
+        return (
+            tuple(sorted(self.participant().items())),
+            tuple((q, a["P"], a["K"]) for q, a in sorted(answers.items())),
+            str(self.photo_path),
+            id(self.scan_result),
+        )
 
-    def _build_answer_panel(self, parent: ttk.Frame) -> None:
-        outer = ttk.LabelFrame(parent, text="Review jawaban", padding=12)
-        outer.grid(row=0, column=1, sticky="nsew", padx=(12, 0))
-        outer.columnconfigure(0, weight=1)
-        outer.rowconfigure(0, weight=1)
+    def _sync_buttons(self) -> None:
+        idle = not (self.scanning or self.building)
+        has_scan = self.scan_result is not None
+        self.choose_button.setEnabled(not self.building)
+        self.scan_button.setEnabled(idle and self.photo_path is not None)
+        self.export_button.setEnabled(idle and has_scan)
+        self.print_button.setEnabled(idle and has_scan)
 
-        canvas = tk.Canvas(outer, highlightthickness=0)
-        scrollbar = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
-        self.answer_frame = ttk.Frame(canvas)
-        self.answer_frame.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
-        answer_window = canvas.create_window((0, 0), window=self.answer_frame, anchor="nw")
-        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(answer_window, width=event.width))
-        canvas.configure(yscrollcommand=scrollbar.set)
-        canvas.grid(row=0, column=0, sticky="nsew")
-        scrollbar.grid(row=0, column=1, sticky="ns")
+    def _run(self, token: int, fn: Callable[[], Any], done: Callable, failed: Callable) -> None:
+        job = _Job(token, fn)
+        self._jobs.append(job)
 
-        self._render_empty_answers()
+        def finish(handler):
+            def inner(*args):
+                self._jobs.remove(job)
+                handler(*args)
 
-    def _build_footer(self, parent: ttk.Frame) -> None:
-        footer = ttk.Frame(parent)
-        footer.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(12, 0))
-        footer.columnconfigure(0, weight=1)
+            return inner
 
-        ttk.Label(footer, textvariable=self.status_var).grid(row=0, column=0, sticky="w")
-        self.export_button = ttk.Button(footer, text="Export Excel", command=self.export_excel, state="disabled")
-        self.export_button.grid(row=0, column=1, sticky="e")
+        job.signals.done.connect(finish(done))
+        job.signals.failed.connect(finish(failed))
+        self.pool.start(job)
 
+    def _discard_session(self) -> None:
+        """Drop the cached report and its temp files (PDF + working workbook)."""
+        self.build = self.build_key = None
+        if self.session_dir:
+            shutil.rmtree(self.session_dir, ignore_errors=True)
+            self.session_dir = None
+
+    # ---- photo and scan --------------------------------------------------------
     def choose_photo(self) -> None:
-        path = filedialog.askopenfilename(
-            title="Pilih foto lembar DISC",
-            filetypes=[
-                ("Image files", "*.jpg *.jpeg *.png *.heic"),
-                ("All files", "*.*"),
-            ],
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Pilih foto lembar DISC", "", "Image files (*.jpg *.jpeg *.png *.heic);;All files (*.*)"
         )
         if not path:
             return
-        self.photo_path = Path(path)
-        self.scan_result = None
-        self.export_button.configure(state="disabled")
-        self.photo_label.configure(text=self.photo_path.name)
-        self.status_var.set("Foto siap discan.")
-        self.scan_button.configure(state="normal")
         try:
-            self._show_image(self.input_image_label, self.photo_path, INPUT_PREVIEW_SIZE, "input_preview")
+            preview = load_photo(Path(path))
         except Exception as exc:
-            self.photo_path = None
-            self.scan_button.configure(state="disabled")
-            self.status_var.set("Foto tidak bisa dibuka.")
-            messagebox.showerror("DISC Checker", str(exc))
+            QMessageBox.critical(self, "DISC Checker", f"Foto tidak bisa dibuka.\n{exc}")
             return
-        self._clear_result_preview()
-        self.warning_label.configure(text="")
-        self._render_empty_answers()
+        self.scan_token += 1  # a scan still running belongs to the previous photo; its result is dropped
+        self.scanning = False
+        self.photo_path, self.scan_result = Path(path), None
+        self._discard_session()
+        self.photo_label.setText(self.photo_path.name)
+        size = fit_image_size(preview.size, INPUT_PREVIEW_SIZE)
+        self.input_preview.setPixmap(pil_to_pixmap(preview.resize(size, Image.Resampling.LANCZOS)))
+        self.result_image = None
+        self.result_label.clear()
+        self.result_label.setText(EMPTY_RESULT_TEXT)
+        self.result_label.adjustSize()
+        self.warning_label.setText("")
+        self._render_answers([])
+        self.status.setText("Foto siap discan.")
+        self._sync_buttons()
 
     def scan_photo(self) -> None:
-        if not self.photo_path:
-            messagebox.showwarning("DISC Checker", "Pilih foto terlebih dahulu.")
+        if not self.photo_path or self.scanning:
             return
-
-        self.scan_button.configure(state="disabled")
-        self.export_button.configure(state="disabled")
-        self.status_var.set("Scanning foto...")
-        photo_path = self.photo_path
+        self.scan_token += 1
+        token, photo = self.scan_token, self.photo_path
         debug_dir = OUTPUT_DIR / dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.scanning = True
+        self.status.setText("Scanning foto...")
+        self._sync_buttons()
+        self._run(token, lambda: scan_disc_image(photo, debug_dir=debug_dir), self._scan_finished, self._scan_failed)
 
-        def worker() -> None:
-            try:
-                result = scan_disc_image(photo_path, debug_dir=debug_dir)
-            except Exception as exc:
-                self.root.after(0, lambda error=exc: self._scan_failed(error))
-                return
-            self.root.after(0, lambda: self._scan_finished(result))
+    def _scan_failed(self, token: int, message: str) -> None:
+        if token != self.scan_token:
+            return
+        self.scanning = False
+        self.status.setText("Scan gagal.")
+        self._sync_buttons()
+        QMessageBox.critical(self, "DISC Checker", message)
 
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _scan_failed(self, error: Exception) -> None:
-        self.scan_button.configure(state="normal")
-        self.status_var.set("Scan gagal.")
-        messagebox.showerror("DISC Checker", str(error))
-
-    def _scan_finished(self, result: ScanResult) -> None:
+    def _scan_finished(self, token: int, result: ScanResult) -> None:
+        if token != self.scan_token:
+            return
+        self.scanning = False
         self.scan_result = result
-        self.scan_button.configure(state="normal")
-        self.export_button.configure(state="normal")
-        self.status_var.set("Scan selesai. Cek jawaban sebelum export.")
-        self.warning_label.configure(text=f"{len(result.warnings)} item perlu dicek manual." if result.warnings else "")
-        self._render_answers(result)
+        self._discard_session()
+        rows = question_rows(result.questions)
+        self._render_answers(rows)
+        flagged = [str(r["question"]) for r in rows if r["status"] != "ok"]
+        self.warning_label.setText(f"{len(result.warnings)} item perlu dicek manual." if result.warnings else "")
+        self.review_hint.setText(("Perlu diperiksa: no. " + ", ".join(flagged)) if flagged else "Semua soal terbaca jelas.")
+        self.status.setText("Scan selesai. Cek jawaban sebelum export atau cetak.")
         if result.debug_image:
-            self._load_result_image(Path(result.debug_image))
+            self.result_image = load_photo(Path(result.debug_image))
+            self.fit_result_image()
+        self._sync_buttons()
 
-    def _render_empty_answers(self) -> None:
-        self._render_answer_rows([])
-
-    def _render_answers(self, result: ScanResult) -> None:
-        self._render_answer_rows(question_rows(result.questions))
-
-    def _render_answer_rows(self, rows: list[dict[str, Any]]) -> None:
-        for child in self.answer_frame.winfo_children():
-            child.destroy()
-        self.answer_vars = {}
-
+    def _render_answers(self, rows: list[dict[str, Any]]) -> None:
+        while self.answer_grid.count():
+            self.answer_grid.takeAt(0).widget().deleteLater()
+        self.answer_boxes = {}
         if not rows:
-            ttk.Label(self.answer_frame, text="Belum ada hasil scan.").grid(row=0, column=0, sticky="w")
+            self.review_hint.setText("Belum ada hasil scan.")
             return
-
-        values = ("", "1", "2", "3", "4")
         for block in range(3):
-            column = block * 5
             for offset, title in enumerate(("No", "P", "K", "Status")):
-                ttk.Label(self.answer_frame, text=title).grid(
-                    row=0,
-                    column=column + offset,
-                    padx=(0, 6),
-                    pady=(0, 6),
-                    sticky="w",
-                )
-
-        for row_data in rows:
-            question = int(row_data["question"])
+                self.answer_grid.addWidget(QLabel(f"<b>{title}</b>"), 0, block * 5 + offset)
+        for item in rows:
+            question = int(item["question"])
             row, column = answer_grid_position(question)
-            p_var = tk.StringVar(value=str(row_data["p_option"] or ""))
-            k_var = tk.StringVar(value=str(row_data["k_option"] or ""))
-            self.answer_vars[question] = {"P": p_var, "K": k_var}
+            number = QLabel(f"{question:02d}")
+            status = QLabel(str(item["status"]).upper())
+            if item["status"] != "ok":
+                number.setStyleSheet("color:#b00020; font-weight:700;")
+                status.setStyleSheet("color:#b00020; font-weight:700;")
+            boxes = {}
+            for kind, offset in (("P", 1), ("K", 2)):
+                combo = QComboBox()
+                combo.addItems(["", "1", "2", "3", "4"])
+                combo.setCurrentText(str(item[f"{kind.lower()}_option"] or ""))
+                boxes[kind] = combo
+                self.answer_grid.addWidget(combo, row, column + offset)
+            self.answer_boxes[question] = boxes
+            self.answer_grid.addWidget(number, row, column)
+            self.answer_grid.addWidget(status, row, column + 3)
 
-            ttk.Label(self.answer_frame, text=f"{question:02d}", width=3).grid(
-                row=row,
-                column=column,
-                padx=(0, 4),
-                pady=3,
-                sticky="w",
-            )
-            ttk.Combobox(self.answer_frame, textvariable=p_var, values=values, width=3, state="readonly").grid(
-                row=row, column=column + 1, padx=1, pady=3
-            )
-            ttk.Combobox(self.answer_frame, textvariable=k_var, values=values, width=3, state="readonly").grid(
-                row=row, column=column + 2, padx=1, pady=3
-            )
-            ttk.Label(self.answer_frame, text=row_data["status"].upper(), width=6).grid(
-                row=row, column=column + 3, padx=(6, 12), pady=3, sticky="w"
-            )
-
-    def export_excel(self) -> None:
-        if not self.scan_result:
-            messagebox.showwarning("DISC Checker", "Scan foto dulu sebelum export.")
-            return
-        if not TEMPLATE_PATH.exists():
-            messagebox.showerror("DISC Checker", "DISC.xlsx tidak ditemukan di root project.")
-            return
-
-        folder = filedialog.askdirectory(title="Pilih folder output", initialdir=str(PROJECT_ROOT))
-        if not folder:
-            return
-
-        try:
-            path = export_disc_workbook(
-                template_path=TEMPLATE_PATH,
-                output_dir=Path(folder),
-                participant=participant_payload(
-                    self.name_var.get(),
-                    self.age_var.get(),
-                    self.gender_var.get(),
-                    self.date_var.get(),
-                ),
-                answers=answer_payload_from_values(self.answer_vars),
-            )
-        except Exception as exc:
-            messagebox.showerror("DISC Checker", str(exc))
-            return
-
-        self.status_var.set(f"Export selesai: {path.name}")
-        messagebox.showinfo("DISC Checker", f"Excel tersimpan:\n{path}")
-
-    def _clear_result_preview(self) -> None:
-        self.result_image_base = None
-        self.result_preview = None
-        self.result_canvas.delete("all")
-        self.result_canvas.create_text(16, 16, anchor="nw", text="Overlay hasil scan akan tampil di sini", fill="#65717f")
-        self.result_canvas.configure(scrollregion=(0, 0, 1, 1))
-        self.zoom_var.set(100)
-
-    def _load_result_image(self, path: Path) -> None:
-        self.result_image_base = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
-        self.fit_result_image()
-
+    # ---- scan overlay viewer ----------------------------------------------------
     def fit_result_image(self) -> None:
-        if self.result_image_base is None:
+        if self.result_image is None:
             return
-        box = (
-            max(1, self.result_canvas.winfo_width() - 20),
-            max(1, self.result_canvas.winfo_height() - 20),
-        )
-        self.zoom_var.set(fit_zoom_percent(self.result_image_base.size, box))
+        view = self.result_scroll.viewport().size()
+        self.zoom = fit_zoom_percent(self.result_image.size, (max(1, view.width() - 20), max(1, view.height() - 20)))
         self._render_result_image()
 
     def zoom_result(self, delta: int) -> None:
-        if self.result_image_base is None:
+        if self.result_image is None:
             return
-        self.zoom_var.set(clamp_zoom(self.zoom_var.get() + delta))
+        self.zoom = clamp_zoom(self.zoom + delta)
         self._render_result_image()
 
     def _render_result_image(self) -> None:
-        if self.result_image_base is None:
-            self._clear_result_preview()
-            return
-        size = zoom_image_size(self.result_image_base.size, self.zoom_var.get())
-        image = self.result_image_base.resize(size, Image.Resampling.LANCZOS)
-        self.result_preview = ImageTk.PhotoImage(image)
-        self.result_canvas.delete("all")
-        self.result_canvas_image = self.result_canvas.create_image(0, 0, anchor="nw", image=self.result_preview)
-        self.result_canvas.configure(scrollregion=(0, 0, size[0], size[1]))
+        size = zoom_image_size(self.result_image.size, self.zoom)
+        self.result_label.setPixmap(pil_to_pixmap(self.result_image.resize(size, Image.Resampling.LANCZOS)))
+        self.result_label.adjustSize()
+        self.zoom_label.setText(f"{self.zoom}%")
 
-    def _show_image(self, label: ttk.Label, path: Path, box_size: tuple[int, int], attr_name: str) -> None:
-        image = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
-        image = image.resize(fit_image_size(image.size, box_size), Image.Resampling.LANCZOS)
-        preview = ImageTk.PhotoImage(image)
-        setattr(self, attr_name, preview)
-        label.configure(image=preview, text="")
+    # ---- Export Excel ---------------------------------------------------------------
+    def export_excel(self) -> None:
+        if not self.scan_result:
+            QMessageBox.warning(self, "DISC Checker", "Scan foto dulu sebelum export.")
+            return
+        if not TEMPLATE_PATH.exists():
+            QMessageBox.critical(self, "DISC Checker", "DISC.xlsx tidak ditemukan di root project.")
+            return
+        try:
+            path = export_disc_workbook(
+                template_path=TEMPLATE_PATH,
+                output_dir=RESULTS_DIR,
+                participant=self.participant(),
+                answers=self.answers(),
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "DISC Checker", str(exc))
+            return
+        self.status.setText(f"Export selesai: {path.name}")
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("DISC Checker")
+        dialog.setIcon(QMessageBox.Icon.Information)
+        dialog.setText("Excel berhasil disimpan.")
+        dialog.setInformativeText(str(path))
+        open_excel = dialog.addButton("Buka Excel", QMessageBox.ButtonRole.ActionRole)
+        open_folder = dialog.addButton("Buka Folder", QMessageBox.ButtonRole.ActionRole)
+        dialog.addButton("Tutup", QMessageBox.ButtonRole.RejectRole)
+        dialog.exec()
+
+        clicked = dialog.clickedButton()
+        if clicked == open_excel:
+            destination = path
+        elif clicked == open_folder:
+            destination = path.parent
+        else:
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(destination))):
+            QMessageBox.warning(self, "DISC Checker", f"Tidak bisa membuka:\n{destination}")
+
+    # ---- Cetak Hasil ----------------------------------------------------------------
+    def print_result(self) -> None:
+        if self.building or self.scanning:  # double-click guard
+            return
+        if not self.scan_result:
+            QMessageBox.warning(self, "DISC Checker", "Scan foto dulu sebelum mencetak.")
+            return
+        if not TEMPLATE_PATH.exists():
+            QMessageBox.critical(self, "DISC Checker", "DISC.xlsx tidak ditemukan.")
+            return
+        key = self._key()
+        if self.build and self.build_key == key and self.build.pdf_path.exists():
+            self._show_preview()
+            return
+        self._discard_session()  # form changed since the last preview: rebuild from the latest data
+        self.session_dir = Path(tempfile.mkdtemp(prefix="disc_print_"))
+        self.build_token += 1
+        token, session = self.build_token, self.session_dir
+        participant, answers = self.participant(), self.answers()
+        name = safe_filename_name(participant["name"] or "PESERTA")
+        self.building = True
+        self.status.setText("Menyiapkan laporan di Excel...")
+        self._sync_buttons()
+        self._run(
+            token,
+            lambda: build_report(TEMPLATE_PATH, session, participant, answers, name),
+            lambda t, build: self._build_finished(t, build, key),
+            self._build_failed,
+        )
+
+    def _build_failed(self, token: int, message: str) -> None:
+        if token != self.build_token:
+            return
+        self.building = False
+        self._discard_session()
+        self.status.setText("Laporan gagal dibuat. Data review tetap tersimpan.")
+        self._sync_buttons()
+        QMessageBox.critical(self, "DISC Checker", message)
+
+    def _build_finished(self, token: int, build: ReportBuild, key: tuple) -> None:
+        if token != self.build_token:
+            return
+        self.building = False
+        self.build, self.build_key = build, key
+        self.status.setText(f"Laporan siap (profil {build.profile}).")
+        self._sync_buttons()
+        self._show_preview()
+
+    def _show_preview(self) -> None:
+        key = self.build_key
+        dialog = PrintPreviewDialog(
+            self.build, self.participant()["name"] or "PESERTA", RESULTS_DIR, lambda: self._key() == key, self
+        )
+        dialog.exec()
+        if dialog.archived_path:
+            self.status.setText(f"Pekerjaan cetak dikirim. Excel tersimpan di {dialog.archived_path}")
+            self._discard_session()  # printed and archived: temp PDF and workbook are no longer needed
+        elif dialog.printed:
+            self.status.setText("Pekerjaan cetak dikirim, tetapi Excel belum tersimpan.")
+        dialog.deleteLater()
+
+    def closeEvent(self, event) -> None:
+        self.scan_token += 1
+        self.build_token += 1
+        self._discard_session()
+        super().closeEvent(event)
+
+
+EMPTY_RESULT_TEXT = "Overlay hasil scan akan tampil di sini"
 
 
 def main() -> None:
-    root = tk.Tk()
-    ttk.Style(root).theme_use("clam")
-    DiscCheckerApp(root)
-    root.mainloop()
+    if sys.platform == "win32":
+        os.environ.setdefault("QT_QPA_PLATFORM", "windows:darkmode=0")
+    app = QApplication(sys.argv)
+    window = DiscCheckerWindow()
+    window.show()
+    sys.exit(app.exec())
 
 
 if __name__ == "__main__":

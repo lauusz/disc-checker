@@ -17,7 +17,7 @@ The app runs locally and does not use any AI API. Image scanning is handled with
 
 ```text
 app/
-  desktop.py                 Tkinter desktop app
+  desktop.py                 PySide6 desktop app (scan, review, Cetak Hasil)
   requirements.txt           Python dependencies
   scanner/                   Scanner and Excel export core
   config/answer_boxes.json   Answer box coordinates
@@ -65,9 +65,8 @@ app\.venv\Scripts\python.exe app/desktop.py
 3. Click `Scan Foto`.
 4. Review the scan preview and detected answers.
 5. Correct any wrong or uncertain answers manually.
-6. Click `Export Excel`.
-7. Select the output folder.
-8. The exported Excel file will be saved using the `NAMA_DISC.xlsx` format.
+6. Click `Export Excel` to save `NAMA_DISC.xlsx` and then choose `Buka Excel` or `Buka Folder`. For printing, click `Cetak Hasil`, select a printer in the preview, and click `Cetak`. The Excel archive is saved after the print job is sent.
+7. Both actions save Excel files to the `results` folder beside the EXE, or at the project root when running from source.
 
 ## Build an EXE
 
